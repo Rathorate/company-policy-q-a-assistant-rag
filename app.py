@@ -9,10 +9,16 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
+from sentence_transformers import SentenceTransformer, util
+
 ROOT = Path(__file__).resolve().parent
 POLICY_DIR = Path(os.getenv("POLICY_DIR", ROOT / "policies"))
 PORT = int(os.getenv("PORT", "8000"))
 REFUSAL = "The policy documents do not contain information about this."
+
+MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+MODEL = SentenceTransformer(MODEL_NAME)
+
 
 @dataclass(frozen=True)
 class Chunk:
@@ -71,21 +77,41 @@ def sentences(text: str) -> list[str]:
     return [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", text) if s.strip()]
 
 
+_INDEX_ITEMS: list[tuple[Chunk, str]] = []
+_INDEX_EMBEDDINGS: Any = None
+
+
 def rank_sentences(query: str, chunks: list[Chunk]) -> list[tuple[float, Chunk, str]]:
-    qterms = set(terms(query))
-    if not qterms:
-        return []
-    ranked = []
-    for chunk in chunks:
-        for sentence in sentences(chunk.text):
-            st = set(terms(sentence))
-            overlap = qterms & st
-            if overlap:
-                # Reward coverage of the user's distinctive terms; damp down generic matches.
-                score = len(overlap) / len(qterms)
-                if len(overlap) >= 2:
-                    score += 0.15
-                ranked.append((score, chunk, sentence))
+    """Rank exact policy sentences by semantic similarity to the question."""
+    global _INDEX_EMBEDDINGS
+
+    # Build the in-memory sentence index once, then reuse it for later questions.
+    if _INDEX_EMBEDDINGS is None:
+        _INDEX_ITEMS[:] = [
+            (chunk, sentence)
+            for chunk in chunks
+            for sentence in sentences(chunk.text)
+        ]
+        if not _INDEX_ITEMS:
+            return []
+        _INDEX_EMBEDDINGS = MODEL.encode(
+            [sentence for _, sentence in _INDEX_ITEMS],
+            convert_to_tensor=True,
+            normalize_embeddings=True,
+            show_progress_bar=False,
+        )
+
+    query_embedding = MODEL.encode(
+        query,
+        convert_to_tensor=True,
+        normalize_embeddings=True,
+        show_progress_bar=False,
+    )
+    scores = util.cos_sim(query_embedding, _INDEX_EMBEDDINGS)[0]
+    ranked = [
+        (float(scores[index].item()), chunk, sentence)
+        for index, (chunk, sentence) in enumerate(_INDEX_ITEMS)
+    ]
     return sorted(ranked, key=lambda item: item[0], reverse=True)
 
 
